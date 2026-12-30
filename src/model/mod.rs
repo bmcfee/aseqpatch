@@ -144,13 +144,72 @@ impl TopologySnapshot {
             .collect()
     }
 
+    #[must_use]
+    pub fn port_label(&self, addr: PortAddr) -> String {
+        self.port(addr).map_or_else(
+            || addr.to_string(),
+            |(client, port)| format!("{}:{}", client.name, port.name),
+        )
+    }
+
+    #[must_use]
+    pub fn connection_label(&self, conn: Connection) -> String {
+        format!(
+            "{} -> {}",
+            self.port_label(conn.source),
+            self.port_label(conn.dest)
+        )
+    }
+
+    #[must_use]
+    pub fn is_connection_visible(&self, conn: Connection, show_system: bool) -> bool {
+        self.port(conn.source)
+            .is_some_and(|(sc, sp)| (!sc.is_system || show_system) && sp.is_source())
+            && self
+                .port(conn.dest)
+                .is_some_and(|(dc, dp)| (!dc.is_system || show_system) && dp.is_destination())
+    }
+
+    #[must_use]
+    pub fn visible_connections(&self, show_system: bool) -> Vec<Connection> {
+        self.connections
+            .iter()
+            .copied()
+            .filter(|&c| self.is_connection_visible(c, show_system))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn visible_connections_for_source(
+        &self,
+        source: PortAddr,
+        show_system: bool,
+    ) -> Vec<Connection> {
+        self.connections
+            .iter()
+            .copied()
+            .filter(|&c| c.source == source && self.is_connection_visible(c, show_system))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn visible_connections_for_dest(
+        &self,
+        dest: PortAddr,
+        show_system: bool,
+    ) -> Vec<Connection> {
+        self.connections
+            .iter()
+            .copied()
+            .filter(|&c| c.dest == dest && self.is_connection_visible(c, show_system))
+            .collect()
+    }
+
     /// Returns `(visible_sources, visible_destinations, visible_connections)`.
     #[must_use]
     pub fn visible_counts(&self, show_system: bool) -> (usize, usize, usize) {
         let mut sources = 0usize;
         let mut destinations = 0usize;
-        let mut visible_sources = BTreeSet::new();
-        let mut visible_dests = BTreeSet::new();
 
         for client in &self.clients {
             if client.is_system && !show_system {
@@ -159,11 +218,9 @@ impl TopologySnapshot {
             for port in &client.ports {
                 if port.is_source() {
                     sources += 1;
-                    visible_sources.insert(port.addr);
                 }
                 if port.is_destination() {
                     destinations += 1;
-                    visible_dests.insert(port.addr);
                 }
             }
         }
@@ -171,7 +228,7 @@ impl TopologySnapshot {
         let connections = self
             .connections
             .iter()
-            .filter(|c| visible_sources.contains(&c.source) && visible_dests.contains(&c.dest))
+            .filter(|&&c| self.is_connection_visible(c, show_system))
             .count();
 
         (sources, destinations, connections)
@@ -538,5 +595,40 @@ mod tests {
         let snap = sample_snapshot();
         assert_eq!(snap.visible_counts(false), (2, 2, 1));
         assert_eq!(snap.visible_counts(true), (4, 3, 2));
+    }
+
+    #[test]
+    fn labels_and_visible_connection_queries() {
+        let snap = sample_snapshot();
+        let sys_conn = Connection::new(PortAddr::new(0, 1), PortAddr::new(28, 0));
+        let user_conn = Connection::new(PortAddr::new(20, 0), PortAddr::new(28, 0));
+
+        assert_eq!(
+            snap.port_label(PortAddr::new(20, 0)),
+            "KeyStep 37:KeyStep 37 MIDI 1"
+        );
+        assert_eq!(snap.port_label(PortAddr::new(99, 0)), "99:0");
+        assert_eq!(
+            snap.connection_label(user_conn),
+            "KeyStep 37:KeyStep 37 MIDI 1 -> reface DX:reface DX MIDI 1"
+        );
+
+        assert!(!snap.is_connection_visible(sys_conn, false));
+        assert!(snap.is_connection_visible(sys_conn, true));
+        assert_eq!(snap.visible_connections(false), vec![user_conn]);
+        assert_eq!(snap.visible_connections(true), vec![sys_conn, user_conn]);
+
+        assert_eq!(
+            snap.visible_connections_for_source(PortAddr::new(0, 1), false),
+            Vec::<Connection>::new()
+        );
+        assert_eq!(
+            snap.visible_connections_for_dest(PortAddr::new(28, 0), false),
+            vec![user_conn]
+        );
+        assert_eq!(
+            snap.visible_connections_for_dest(PortAddr::new(28, 0), true),
+            vec![sys_conn, user_conn]
+        );
     }
 }

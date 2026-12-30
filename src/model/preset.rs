@@ -34,19 +34,13 @@ impl Preset {
         show_system: bool,
     ) -> Self {
         let mut rules = Vec::new();
-        for conn in &snapshot.connections {
+        for conn in snapshot.visible_connections(show_system) {
             let Some((src_client, src_port)) = snapshot.port(conn.source) else {
                 continue;
             };
             let Some((dst_client, dst_port)) = snapshot.port(conn.dest) else {
                 continue;
             };
-            if (!show_system && (src_client.is_system || dst_client.is_system))
-                || !src_port.is_source()
-                || !dst_port.is_destination()
-            {
-                continue;
-            }
             rules.push(PresetRule {
                 source_client: src_client.name.trim().to_string(),
                 source_port: src_port.name.trim().to_string(),
@@ -192,6 +186,7 @@ pub fn normalize_alsa_name(name: &str) -> String {
 pub struct PresetResolution {
     pub to_connect: Vec<Connection>,
     pub already_connected: usize,
+    pub matched_rules: usize,
     pub to_disconnect: Vec<Connection>,
     pub offline_rules: Vec<PresetRule>,
     pub total_rules: usize,
@@ -202,7 +197,7 @@ impl PresetResolution {
     /// `Applied "Synth Rig": 4/5 connected, 1 offline`.
     #[must_use]
     pub fn summary(&self, preset_name: &str) -> String {
-        let connected = self.to_connect.len() + self.already_connected;
+        let connected = self.matched_rules;
         let offline = self.offline_rules.len();
         if offline > 0 {
             format!(
@@ -350,6 +345,7 @@ pub fn resolve_preset(
     let mut desired = BTreeSet::new();
     let mut to_connect = Vec::new();
     let mut already_connected = 0usize;
+    let mut matched_rules = 0usize;
     let mut offline_rules = Vec::new();
 
     for rule in &preset.rules {
@@ -358,6 +354,7 @@ pub fn resolve_preset(
 
         match (src, dst) {
             (Some(source), Some(dest)) => {
+                matched_rules += 1;
                 let conn = Connection::new(source, dest);
                 if desired.insert(conn) {
                     if snapshot.is_connected(source, dest) {
@@ -371,23 +368,20 @@ pub fn resolve_preset(
         }
     }
 
-    let mut to_disconnect = Vec::new();
-    if replace {
-        let visible_src: BTreeSet<PortAddr> = source_candidates.iter().map(|c| c.addr).collect();
-        let visible_dst: BTreeSet<PortAddr> = dest_candidates.iter().map(|c| c.addr).collect();
-        for conn in &snapshot.connections {
-            if visible_src.contains(&conn.source)
-                && visible_dst.contains(&conn.dest)
-                && !desired.contains(conn)
-            {
-                to_disconnect.push(*conn);
-            }
-        }
-    }
+    let to_disconnect = if replace {
+        snapshot
+            .visible_connections(show_system)
+            .into_iter()
+            .filter(|conn| !desired.contains(conn))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     PresetResolution {
         to_connect,
         already_connected,
+        matched_rules,
         to_disconnect,
         offline_rules,
         total_rules: preset.rules.len(),
@@ -550,6 +544,47 @@ mod tests {
         assert_eq!(
             replaced.to_disconnect,
             vec![Connection::new(PortAddr::new(60, 0), PortAddr::new(48, 0))]
+        );
+    }
+
+    #[test]
+    fn duplicate_resolving_rules_keep_accurate_summary_counts() {
+        let preset = Preset {
+            name: "Duplicate Routes".to_string(),
+            rules: vec![
+                PresetRule {
+                    source_client: "KeyStep 37".to_string(),
+                    source_port: "KeyStep 37 MIDI 1".to_string(),
+                    dest_client: "reface DX".to_string(),
+                    dest_port: "reface DX MIDI 1".to_string(),
+                },
+                PresetRule {
+                    source_client: "KeyStep 37 (1)".to_string(),
+                    source_port: "KeyStep 37 MIDI 1".to_string(),
+                    dest_client: "reface DX".to_string(),
+                    dest_port: "reface DX MIDI 1".to_string(),
+                },
+            ],
+        };
+        let snapshot = TopologySnapshot {
+            clients: vec![
+                make_client(
+                    20,
+                    "KeyStep 37",
+                    vec![(0, "KeyStep 37 MIDI 1", true, false)],
+                ),
+                make_client(28, "reface DX", vec![(0, "reface DX MIDI 1", false, true)]),
+            ],
+            connections: Vec::new(),
+        };
+
+        let res = resolve_preset(&preset, &snapshot, false, false);
+        assert_eq!(res.to_connect.len(), 1);
+        assert_eq!(res.matched_rules, 2);
+        assert_eq!(res.total_rules, 2);
+        assert_eq!(
+            res.summary("Duplicate Routes"),
+            "Applied \"Duplicate Routes\": 2/2 connected"
         );
     }
 }

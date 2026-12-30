@@ -117,46 +117,32 @@ impl ThemePalette {
     }
 }
 
-/// Builds Adwaita-inspired dark [`egui::Visuals`].
+/// Builds Adwaita-inspired [`egui::Visuals`] for either dark or light mode.
 #[must_use]
-pub fn adwaita_dark_visuals() -> Visuals {
-    let p = ThemePalette::dark();
-    let mut v = Visuals::dark();
-    v.panel_fill = p.toolbar_bg;
-    v.window_fill = p.card_bg;
-    v.extreme_bg_color = p.gutter_bg;
-    v.faint_bg_color = p.column_bg;
-    v.override_text_color = Some(p.text_primary);
-    v.selection.bg_fill = p.accent;
-    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-    v.window_corner_radius = CornerRadius::same(8);
-    v.menu_corner_radius = CornerRadius::same(8);
-    v.widgets.noninteractive.bg_fill = p.card_bg;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border_subtle);
-    v.widgets.noninteractive.corner_radius = CornerRadius::same(6);
-    v.widgets.inactive.bg_fill = Color32::from_rgb(52, 52, 58);
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(52, 52, 58);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.card_border);
-    v.widgets.inactive.corner_radius = CornerRadius::same(6);
-    v.widgets.hovered.bg_fill = Color32::from_rgb(64, 64, 72);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(64, 64, 72);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
-    v.widgets.hovered.corner_radius = CornerRadius::same(6);
-    v.widgets.active.bg_fill = Color32::from_rgb(76, 76, 86);
-    v.widgets.active.weak_bg_fill = Color32::from_rgb(76, 76, 86);
-    v.widgets.active.bg_stroke = Stroke::new(1.2, p.accent);
-    v.widgets.active.corner_radius = CornerRadius::same(6);
-    v
-}
+pub fn adwaita_visuals(dark: bool) -> Visuals {
+    let p = ThemePalette::for_theme(dark);
+    let mut v = if dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
+    let (inactive_fill, hovered_fill, active_fill) = if dark {
+        (
+            Color32::from_rgb(52, 52, 58),
+            Color32::from_rgb(64, 64, 72),
+            Color32::from_rgb(76, 76, 86),
+        )
+    } else {
+        (
+            Color32::from_rgb(235, 236, 240),
+            Color32::from_rgb(225, 228, 236),
+            Color32::from_rgb(212, 218, 230),
+        )
+    };
 
-/// Builds Adwaita-inspired light [`egui::Visuals`].
-#[must_use]
-pub fn adwaita_light_visuals() -> Visuals {
-    let p = ThemePalette::light();
-    let mut v = Visuals::light();
     v.panel_fill = p.toolbar_bg;
     v.window_fill = p.card_bg;
-    v.extreme_bg_color = Color32::from_rgb(255, 255, 255);
+    v.extreme_bg_color = if dark { p.gutter_bg } else { Color32::WHITE };
     v.faint_bg_color = p.column_bg;
     v.override_text_color = Some(p.text_primary);
     v.selection.bg_fill = p.accent;
@@ -166,16 +152,16 @@ pub fn adwaita_light_visuals() -> Visuals {
     v.widgets.noninteractive.bg_fill = p.card_bg;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border_subtle);
     v.widgets.noninteractive.corner_radius = CornerRadius::same(6);
-    v.widgets.inactive.bg_fill = Color32::from_rgb(235, 236, 240);
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(235, 236, 240);
+    v.widgets.inactive.bg_fill = inactive_fill;
+    v.widgets.inactive.weak_bg_fill = inactive_fill;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.card_border);
     v.widgets.inactive.corner_radius = CornerRadius::same(6);
-    v.widgets.hovered.bg_fill = Color32::from_rgb(225, 228, 236);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(225, 228, 236);
+    v.widgets.hovered.bg_fill = hovered_fill;
+    v.widgets.hovered.weak_bg_fill = hovered_fill;
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
     v.widgets.hovered.corner_radius = CornerRadius::same(6);
-    v.widgets.active.bg_fill = Color32::from_rgb(212, 218, 230);
-    v.widgets.active.weak_bg_fill = Color32::from_rgb(212, 218, 230);
+    v.widgets.active.bg_fill = active_fill;
+    v.widgets.active.weak_bg_fill = active_fill;
     v.widgets.active.bg_stroke = Stroke::new(1.2, p.accent);
     v.widgets.active.corner_radius = CornerRadius::same(6);
     v
@@ -196,4 +182,23 @@ pub fn wire_color_for_client(palette: &ThemePalette, client_name: &str, client_i
     }
     let idx = (hash as usize) % palette.wire_colors.len();
     palette.wire_colors[idx]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_color_is_deterministic_by_name_and_falls_back_to_id() {
+        let palette = ThemePalette::dark();
+        let c1 = wire_color_for_client(&palette, "Arturia KeyStep 37", 20);
+        let c2 = wire_color_for_client(&palette, "Arturia KeyStep 37", 44);
+        assert_eq!(c1, c2);
+        assert!(palette.wire_colors.contains(&c1));
+
+        let empty1 = wire_color_for_client(&palette, "", 20);
+        let empty2 = wire_color_for_client(&palette, "", 20);
+        assert_eq!(empty1, empty2);
+        assert!(palette.wire_colors.contains(&empty1));
+    }
 }

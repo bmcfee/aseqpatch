@@ -250,7 +250,7 @@ fn run_alsa_worker(
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     WorkerCommand::Snapshot(reply) => {
-                        let _ = reply.send(read_snapshot(&seq, own_client_id));
+                        let _ = reply.send(Ok(read_snapshot(&seq, own_client_id)));
                     }
                     WorkerCommand::Connect {
                         source,
@@ -293,9 +293,8 @@ fn run_alsa_worker(
         if alsa_flags.contains(poll::Flags::IN)
             && drain_topology_events(&seq)
             && let Some(cb) = callback.as_ref()
-            && let Ok(snap) = read_snapshot(&seq, own_client_id)
         {
-            cb(snap);
+            cb(read_snapshot(&seq, own_client_id));
         }
     }
 }
@@ -335,32 +334,24 @@ fn drain_topology_events(seq: &Seq) -> bool {
     changed
 }
 
+const fn to_alsa_addr(addr: PortAddr) -> Addr {
+    Addr {
+        client: addr.client,
+        port: addr.port,
+    }
+}
+
 fn subscribe_ports(seq: &Seq, source: PortAddr, dest: PortAddr) -> Result<(), String> {
     let sub = PortSubscribe::empty().map_err(|err| format!("PortSubscribe error: {err}"))?;
-    sub.set_sender(Addr {
-        client: source.client,
-        port: source.port,
-    });
-    sub.set_dest(Addr {
-        client: dest.client,
-        port: dest.port,
-    });
+    sub.set_sender(to_alsa_addr(source));
+    sub.set_dest(to_alsa_addr(dest));
     seq.subscribe_port(&sub)
         .map_err(|err| format!("Failed to connect {source} -> {dest}: {err}"))
 }
 
 fn unsubscribe_ports(seq: &Seq, source: PortAddr, dest: PortAddr) -> Result<(), String> {
-    seq.unsubscribe_port(
-        Addr {
-            client: source.client,
-            port: source.port,
-        },
-        Addr {
-            client: dest.client,
-            port: dest.port,
-        },
-    )
-    .map_err(|err| format!("Failed to disconnect {source} -> {dest}: {err}"))
+    seq.unsubscribe_port(to_alsa_addr(source), to_alsa_addr(dest))
+        .map_err(|err| format!("Failed to disconnect {source} -> {dest}: {err}"))
 }
 
 fn map_port_caps(caps: PortCap) -> PortCaps {
@@ -374,7 +365,7 @@ fn map_port_caps(caps: PortCap) -> PortCaps {
     }
 }
 
-fn read_snapshot(seq: &Seq, own_client_id: i32) -> Result<TopologySnapshot, String> {
+fn read_snapshot(seq: &Seq, own_client_id: i32) -> TopologySnapshot {
     let mut clients = Vec::new();
     let mut source_addrs = Vec::new();
     let mut dest_addrs = BTreeSet::new();
@@ -431,11 +422,7 @@ fn read_snapshot(seq: &Seq, own_client_id: i32) -> Result<TopologySnapshot, Stri
 
     let mut connections = Vec::new();
     for src in source_addrs {
-        let alsa_src = Addr {
-            client: src.client,
-            port: src.port,
-        };
-        for sub in PortSubscribeIter::new(seq, alsa_src, QuerySubsType::READ) {
+        for sub in PortSubscribeIter::new(seq, to_alsa_addr(src), QuerySubsType::READ) {
             let d = sub.get_dest();
             let dest = PortAddr::new(d.client, d.port);
             if dest_addrs.contains(&dest) {
@@ -447,8 +434,73 @@ fn read_snapshot(seq: &Seq, own_client_id: i32) -> Result<TopologySnapshot, Stri
     connections.sort();
     connections.dedup();
 
-    Ok(TopologySnapshot {
+    TopologySnapshot {
         clients,
         connections,
-    })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_port_caps_preserves_alsa_flags() {
+        let duplex = map_port_caps(
+            PortCap::READ
+                | PortCap::SUBS_READ
+                | PortCap::WRITE
+                | PortCap::SUBS_WRITE
+                | PortCap::DUPLEX,
+        );
+        assert!(duplex.is_source());
+        assert!(duplex.is_destination());
+        assert!(duplex.duplex);
+
+        let no_export = map_port_caps(
+            PortCap::READ
+                | PortCap::SUBS_READ
+                | PortCap::WRITE
+                | PortCap::SUBS_WRITE
+                | PortCap::NO_EXPORT,
+        );
+        assert!(!no_export.is_source());
+        assert!(!no_export.is_destination());
+
+        let unsubscribable = map_port_caps(PortCap::READ | PortCap::WRITE);
+        assert!(!unsubscribable.is_source());
+        assert!(!unsubscribable.is_destination());
+    }
+
+    #[test]
+    fn topology_event_filter_matches_only_graph_events() {
+        for ev in [
+            EventType::ClientStart,
+            EventType::ClientExit,
+            EventType::ClientChange,
+            EventType::PortStart,
+            EventType::PortExit,
+            EventType::PortChange,
+            EventType::PortSubscribed,
+            EventType::PortUnsubscribed,
+        ] {
+            assert!(
+                is_topology_event(ev),
+                "{ev:?} should trigger topology refresh"
+            );
+        }
+
+        for ev in [
+            EventType::Noteon,
+            EventType::Noteoff,
+            EventType::Controller,
+            EventType::Clock,
+            EventType::Sysex,
+        ] {
+            assert!(
+                !is_topology_event(ev),
+                "{ev:?} should not trigger topology refresh"
+            );
+        }
+    }
 }

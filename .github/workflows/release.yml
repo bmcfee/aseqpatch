@@ -37,6 +37,7 @@ jobs:
           mkdir -p "${PKG_DIR}"
           cp target/release/aseqpatch "${PKG_DIR}/"
           cp README.md "${PKG_DIR}/"
+          cp LICENSE "${PKG_DIR}/"
           cp packaging/aseqpatch.desktop "${PKG_DIR}/"
           tar -czf "${PKG_DIR}.tar.gz" "${PKG_DIR}"
           sha256sum "${PKG_DIR}.tar.gz" > SHA256SUMS.txt

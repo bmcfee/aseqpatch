@@ -142,15 +142,7 @@ fn wire_involves_port(conn: Connection, focused: Option<(PortSide, PortAddr)>) -
 }
 
 fn format_wire_tooltip(snapshot: &TopologySnapshot, conn: Connection) -> String {
-    let src_label = snapshot.port(conn.source).map_or_else(
-        || conn.source.to_string(),
-        |(c, p)| format!("{}:{}", c.name, p.name),
-    );
-    let dst_label = snapshot.port(conn.dest).map_or_else(
-        || conn.dest.to_string(),
-        |(c, p)| format!("{}:{}", c.name, p.name),
-    );
-    format!("{src_label} -> {dst_label}\nClick to disconnect")
+    format!("{}\nClick to disconnect", snapshot.connection_label(conn))
 }
 
 fn paint_clip_indicator(painter: &egui::Painter, tip: Pos2, clip: ClipState, color: Color32) {
@@ -339,19 +331,11 @@ pub fn render_gutter(ui: &mut Ui, rect: Rect, input: &GutterRenderInput<'_>) -> 
         }
     }
 
-    response.context_menu(|ui| {
-        let target_wire: Option<Connection> = ui.data(|d| d.get_temp(menu_wire_id)).flatten();
-        if let Some(conn) = target_wire {
-            let src_label = input.snapshot.port(conn.source).map_or_else(
-                || conn.source.to_string(),
-                |(c, p)| format!("{}:{}", c.name, p.name),
-            );
-            let dst_label = input.snapshot.port(conn.dest).map_or_else(
-                || conn.dest.to_string(),
-                |(c, p)| format!("{}:{}", c.name, p.name),
-            );
+    let target_wire: Option<Connection> = ui.data(|d| d.get_temp(menu_wire_id)).flatten();
+    if let Some(conn) = target_wire {
+        egui::Popup::context_menu(&response).show(|ui| {
             ui.label(
-                egui::RichText::new(format!("{src_label} -> {dst_label}"))
+                egui::RichText::new(input.snapshot.connection_label(conn))
                     .small()
                     .color(input.palette.text_muted),
             );
@@ -360,14 +344,8 @@ pub fn render_gutter(ui: &mut Ui, rect: Rect, input: &GutterRenderInput<'_>) -> 
                 output.context_disconnect_wire = Some(conn);
                 ui.close();
             }
-        } else {
-            ui.label(
-                egui::RichText::new("No wire under cursor")
-                    .small()
-                    .color(input.palette.text_muted),
-            );
-        }
-    });
+        });
+    }
 
     output
 }

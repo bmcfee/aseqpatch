@@ -1,72 +1,36 @@
+pub mod column;
 pub mod gutter;
 pub mod theme;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align, Color32, ComboBox, Context, CornerRadius, Frame, Id, Key, Layout, Margin, Modifiers,
-    Pos2, Rangef, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, Vec2,
+    Align, ComboBox, Context, CornerRadius, Frame, Id, Key, Layout, Margin, Modifiers, Pos2,
+    Rangef, Rect, RichText, Stroke, TextEdit, Ui, Vec2,
 };
 
 use crate::backend::MidiBackend;
 use crate::model::{
-    Connection, FilterMatch, FilteredClientGroup, PatchAction, PortAddr, Preset, PresetStore,
-    TopologySnapshot, UndoStack, filter_topology, resolve_preset,
+    Connection, PatchAction, PortAddr, Preset, PresetStore, TopologySnapshot, UndoDelta, UndoStack,
+    filter_topology, resolve_preset,
 };
+use crate::ui::column::{ColumnInput, DragState, render_port_column};
 use crate::ui::gutter::{
-    ClipState, GutterRenderInput, PortSide, SocketAnchor, draw_drag_preview, render_gutter,
+    GutterRenderInput, PortSide, clamp_anchor_y, draw_drag_preview, render_gutter,
 };
-use crate::ui::theme::{
-    ThemePalette, adwaita_dark_visuals, adwaita_light_visuals, wire_color_for_client,
-};
+use crate::ui::theme::{ThemePalette, adwaita_visuals};
 
-const ROW_HEIGHT: f32 = 30.0;
 const STATUS_TTL: Duration = Duration::from_secs(6);
+const FILTER_INPUT_ID: &str = "patchbay_filter_input";
 
 #[derive(Debug, Clone)]
 struct StatusMessage {
     text: String,
     is_error: bool,
     created_at: Instant,
-}
-
-#[derive(Debug, Clone)]
-struct DragState {
-    origin_side: PortSide,
-    origin_addr: PortAddr,
-    origin_pos: Pos2,
-    pointer_pos: Pos2,
-}
-
-struct ColumnOutput {
-    anchors: HashMap<PortAddr, SocketAnchor>,
-    band: Rangef,
-    hovered_port: Option<(PortSide, PortAddr)>,
-    drag_target_hit: Option<(PortSide, PortAddr)>,
-    started_drag: Option<DragState>,
-    clicked_port: Option<PortAddr>,
-    disconnect_all_for: Option<PortAddr>,
-    copy_addr_for: Option<PortAddr>,
-    clicked_empty: bool,
-}
-
-impl Default for ColumnOutput {
-    fn default() -> Self {
-        Self {
-            anchors: HashMap::new(),
-            band: Rangef::NOTHING,
-            hovered_port: None,
-            drag_target_hit: None,
-            started_drag: None,
-            clicked_port: None,
-            disconnect_all_for: None,
-            copy_addr_for: None,
-            clicked_empty: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +67,7 @@ pub struct PatchbayApp {
     selected_preset: Option<String>,
     replace_on_apply: bool,
     save_dialog_open: bool,
+    focus_save_name_requested: bool,
     save_preset_name: String,
     filter_text: String,
     focus_filter_requested: bool,
@@ -123,9 +88,9 @@ impl PatchbayApp {
         demo_mode: bool,
     ) -> Self {
         cc.egui_ctx
-            .set_visuals_of(egui::Theme::Dark, adwaita_dark_visuals());
+            .set_visuals_of(egui::Theme::Dark, adwaita_visuals(true));
         cc.egui_ctx
-            .set_visuals_of(egui::Theme::Light, adwaita_light_visuals());
+            .set_visuals_of(egui::Theme::Light, adwaita_visuals(false));
         cc.egui_ctx.set_theme(egui::ThemePreference::System);
 
         let mut initial_status = None;
@@ -188,6 +153,7 @@ impl PatchbayApp {
             selected_preset,
             replace_on_apply: false,
             save_dialog_open: false,
+            focus_save_name_requested: false,
             save_preset_name: String::new(),
             filter_text: String::new(),
             focus_filter_requested: false,
@@ -247,20 +213,40 @@ impl PatchbayApp {
         }
     }
 
-    fn port_display_name(&self, addr: PortAddr) -> String {
-        self.snapshot.port(addr).map_or_else(
-            || addr.to_string(),
-            |(c, p)| format!("{}:{}", c.name, p.name),
-        )
+    fn apply_backend_batch(
+        &mut self,
+        to_connect: &[Connection],
+        to_disconnect: &[Connection],
+    ) -> (Vec<Connection>, Vec<Connection>, Option<String>) {
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        let mut first_err = None;
+
+        for &conn in to_disconnect {
+            match self.backend.disconnect(conn.source, conn.dest) {
+                Ok(()) => removed.push(conn),
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
+            }
+        }
+        for &conn in to_connect {
+            match self.backend.connect(conn.source, conn.dest) {
+                Ok(()) => added.push(conn),
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
+            }
+        }
+
+        (added, removed, first_err)
     }
 
     fn connect_pair(&mut self, source: PortAddr, dest: PortAddr) {
         if self.snapshot.is_connected(source, dest) {
             self.set_status(
                 format!(
-                    "Already connected: {} -> {}",
-                    self.port_display_name(source),
-                    self.port_display_name(dest)
+                    "Already connected: {}",
+                    self.snapshot
+                        .connection_label(Connection::new(source, dest))
                 ),
                 false,
             );
@@ -269,11 +255,7 @@ impl PatchbayApp {
         match self.backend.connect(source, dest) {
             Ok(()) => {
                 let conn = Connection::new(source, dest);
-                let label = format!(
-                    "Connect {} -> {}",
-                    self.port_display_name(source),
-                    self.port_display_name(dest)
-                );
+                let label = format!("Connect {}", self.snapshot.connection_label(conn));
                 self.undo_stack
                     .push(PatchAction::connect(label.clone(), conn));
                 self.set_status(label, false);
@@ -290,11 +272,7 @@ impl PatchbayApp {
         match self.backend.disconnect(source, dest) {
             Ok(()) => {
                 let conn = Connection::new(source, dest);
-                let label = format!(
-                    "Disconnect {} -> {}",
-                    self.port_display_name(source),
-                    self.port_display_name(dest)
-                );
+                let label = format!("Disconnect {}", self.snapshot.connection_label(conn));
                 self.undo_stack
                     .push(PatchAction::disconnect(label.clone(), conn));
                 self.set_status(label, false);
@@ -314,27 +292,23 @@ impl PatchbayApp {
 
     fn disconnect_port_all(&mut self, side: PortSide, addr: PortAddr) {
         let conns = match side {
-            PortSide::Source => self.snapshot.connections_for_source(addr),
-            PortSide::Dest => self.snapshot.connections_for_dest(addr),
+            PortSide::Source => self
+                .snapshot
+                .visible_connections_for_source(addr, self.show_system),
+            PortSide::Dest => self
+                .snapshot
+                .visible_connections_for_dest(addr, self.show_system),
         };
         if conns.is_empty() {
             return;
         }
-        let mut removed = Vec::new();
-        let mut first_err = None;
-        for conn in conns {
-            match self.backend.disconnect(conn.source, conn.dest) {
-                Ok(()) => removed.push(conn),
-                Err(err) if first_err.is_none() => first_err = Some(err),
-                Err(_) => {}
-            }
-        }
+        let (_, removed, first_err) = self.apply_backend_batch(&[], &conns);
         if !removed.is_empty() {
             let count = removed.len();
             let label = format!(
                 "Disconnect {count} link{} on {}",
                 if count == 1 { "" } else { "s" },
-                self.port_display_name(addr)
+                self.snapshot.port_label(addr)
             );
             self.undo_stack
                 .push(PatchAction::batch(label.clone(), Vec::new(), removed));
@@ -347,35 +321,13 @@ impl PatchbayApp {
     }
 
     fn disconnect_all_visible(&mut self) {
-        let targets: Vec<Connection> =
-            self.snapshot
-                .connections
-                .iter()
-                .copied()
-                .filter(|conn| {
-                    self.snapshot.port(conn.source).is_some_and(|(sc, sp)| {
-                        (!sc.is_system || self.show_system) && sp.is_source()
-                    }) && self.snapshot.port(conn.dest).is_some_and(|(dc, dp)| {
-                        (!dc.is_system || self.show_system) && dp.is_destination()
-                    })
-                })
-                .collect();
-
+        let targets = self.snapshot.visible_connections(self.show_system);
         if targets.is_empty() {
             self.set_status("No active connections to clear", false);
             return;
         }
 
-        let mut removed = Vec::new();
-        let mut first_err = None;
-        for conn in targets {
-            match self.backend.disconnect(conn.source, conn.dest) {
-                Ok(()) => removed.push(conn),
-                Err(err) if first_err.is_none() => first_err = Some(err),
-                Err(_) => {}
-            }
-        }
-
+        let (_, removed, first_err) = self.apply_backend_batch(&[], &targets);
         if !removed.is_empty() {
             let count = removed.len();
             self.undo_stack
@@ -394,57 +346,25 @@ impl PatchbayApp {
         }
     }
 
-    fn apply_undo(&mut self) {
-        let Some(delta) = self.undo_stack.undo() else {
-            return;
-        };
-        let mut err_msg = None;
-        for conn in &delta.to_disconnect {
-            if let Err(err) = self.backend.disconnect(conn.source, conn.dest)
-                && err_msg.is_none()
-            {
-                err_msg = Some(err);
-            }
-        }
-        for conn in &delta.to_connect {
-            if let Err(err) = self.backend.connect(conn.source, conn.dest)
-                && err_msg.is_none()
-            {
-                err_msg = Some(err);
-            }
-        }
+    fn apply_history_delta(&mut self, delta: UndoDelta, past_verb: &str, op_name: &str) {
+        let (_, _, err_msg) = self.apply_backend_batch(&delta.to_connect, &delta.to_disconnect);
         self.refresh_snapshot_sync();
         if let Some(err) = err_msg {
-            self.set_status(format!("Undo partial failure: {err}"), true);
+            self.set_status(format!("{op_name} partial failure: {err}"), true);
         } else {
-            self.set_status(format!("Undid: {}", delta.label), false);
+            self.set_status(format!("{past_verb}: {}", delta.label), false);
+        }
+    }
+
+    fn apply_undo(&mut self) {
+        if let Some(delta) = self.undo_stack.undo() {
+            self.apply_history_delta(delta, "Undid", "Undo");
         }
     }
 
     fn apply_redo(&mut self) {
-        let Some(delta) = self.undo_stack.redo() else {
-            return;
-        };
-        let mut err_msg = None;
-        for conn in &delta.to_disconnect {
-            if let Err(err) = self.backend.disconnect(conn.source, conn.dest)
-                && err_msg.is_none()
-            {
-                err_msg = Some(err);
-            }
-        }
-        for conn in &delta.to_connect {
-            if let Err(err) = self.backend.connect(conn.source, conn.dest)
-                && err_msg.is_none()
-            {
-                err_msg = Some(err);
-            }
-        }
-        self.refresh_snapshot_sync();
-        if let Some(err) = err_msg {
-            self.set_status(format!("Redo partial failure: {err}"), true);
-        } else {
-            self.set_status(format!("Redid: {}", delta.label), false);
+        if let Some(delta) = self.undo_stack.redo() {
+            self.apply_history_delta(delta, "Redid", "Redo");
         }
     }
 
@@ -491,24 +411,8 @@ impl PatchbayApp {
             self.show_system,
             self.replace_on_apply,
         );
-        let mut added = Vec::new();
-        let mut removed = Vec::new();
-        let mut first_err = None;
-
-        for conn in &resolution.to_disconnect {
-            match self.backend.disconnect(conn.source, conn.dest) {
-                Ok(()) => removed.push(*conn),
-                Err(err) if first_err.is_none() => first_err = Some(err),
-                Err(_) => {}
-            }
-        }
-        for conn in &resolution.to_connect {
-            match self.backend.connect(conn.source, conn.dest) {
-                Ok(()) => added.push(*conn),
-                Err(err) if first_err.is_none() => first_err = Some(err),
-                Err(_) => {}
-            }
-        }
+        let (added, removed, first_err) =
+            self.apply_backend_batch(&resolution.to_connect, &resolution.to_disconnect);
 
         if !added.is_empty() || !removed.is_empty() {
             self.undo_stack.push(PatchAction::batch(
@@ -560,6 +464,9 @@ impl PatchbayApp {
                 self.selected_port = None;
             } else if !self.filter_text.is_empty() {
                 self.filter_text.clear();
+                ctx.memory_mut(|m| m.surrender_focus(Id::unique(FILTER_INPUT_ID)));
+            } else {
+                ctx.memory_mut(|m| m.surrender_focus(Id::unique(FILTER_INPUT_ID)));
             }
         }
 
@@ -575,7 +482,7 @@ impl PatchbayApp {
     }
 
     fn render_toolbar(&mut self, ui: &mut Ui, palette: &ThemePalette) {
-        let filter_id = Id::unique("patchbay_filter_input");
+        let filter_id = Id::unique(FILTER_INPUT_ID);
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
@@ -631,6 +538,7 @@ impl PatchbayApp {
             {
                 self.save_preset_name = self.selected_preset.clone().unwrap_or_default();
                 self.save_dialog_open = !self.save_dialog_open;
+                self.focus_save_name_requested = self.save_dialog_open;
             }
 
             let has_preset = self.selected_preset.is_some();
@@ -704,8 +612,13 @@ impl PatchbayApp {
                     ui.ctx().set_theme(pref);
                 }
 
-                ui.toggle_value(&mut self.show_system, "System ports")
-                    .on_hover_text("Show or hide ALSA System client (Timer, Announce)");
+                if ui
+                    .toggle_value(&mut self.show_system, "System ports")
+                    .on_hover_text("Show or hide ALSA System client (Timer, Announce)")
+                    .changed()
+                {
+                    self.prune_stale_selection();
+                }
             });
         });
 
@@ -720,7 +633,10 @@ impl PatchbayApp {
                         .desired_width(220.0)
                         .hint_text("e.g. Synth Rig"),
                 );
-                edit.request_focus();
+                if self.focus_save_name_requested {
+                    edit.request_focus();
+                    self.focus_save_name_requested = false;
+                }
                 let enter_pressed = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if ui.button("Save Preset").clicked() || enter_pressed {
                     let name = self.save_preset_name.clone();
@@ -736,10 +652,13 @@ impl PatchbayApp {
     fn render_status_bar(&mut self, ui: &mut Ui, palette: &ThemePalette) {
         let (src_count, dst_count, conn_count) = self.snapshot.visible_counts(self.show_system);
 
-        if let Some(status) = &self.status
-            && status.created_at.elapsed() > STATUS_TTL
-        {
-            self.status = None;
+        if let Some(status) = &self.status {
+            let elapsed = status.created_at.elapsed();
+            if elapsed >= STATUS_TTL {
+                self.status = None;
+            } else {
+                ui.ctx().request_repaint_after(STATUS_TTL - elapsed);
+            }
         }
 
         ui.horizontal(|ui| {
@@ -774,7 +693,7 @@ impl PatchbayApp {
                 ui.label(
                     RichText::new(format!(
                         "· Selected {side_label}: {} (click targets or Esc)",
-                        self.port_display_name(sel.1)
+                        self.snapshot.port_label(sel.1)
                     ))
                     .small()
                     .color(palette.accent),
@@ -800,329 +719,6 @@ impl PatchbayApp {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_port_column(
-        snapshot: &TopologySnapshot,
-        selected_port: Option<(PortSide, PortAddr)>,
-        drag_origin_side: Option<PortSide>,
-        ui: &mut Ui,
-        rect: Rect,
-        side: PortSide,
-        groups: &[FilteredClientGroup<'_>],
-        connected_ports: &BTreeSet<PortAddr>,
-        highlighted_counterparts: &BTreeSet<PortAddr>,
-        palette: &ThemePalette,
-    ) -> ColumnOutput {
-        let mut out = ColumnOutput::default();
-
-        let mut col_ui = ui.new_child(
-            UiBuilder::new()
-                .max_rect(rect)
-                .layout(Layout::top_down(Align::Min)),
-        );
-
-        col_ui.painter().rect_filled(rect, 0.0, palette.column_bg);
-
-        let header_title = match side {
-            PortSide::Source => "Outputs / Sources",
-            PortSide::Dest => "Inputs / Destinations",
-        };
-        let header_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 28.0));
-        col_ui
-            .painter()
-            .rect_filled(header_rect, 0.0, palette.toolbar_bg);
-        col_ui.painter().line_segment(
-            [header_rect.left_bottom(), header_rect.right_bottom()],
-            Stroke::new(1.0, palette.border_subtle),
-        );
-        col_ui.scope_builder(UiBuilder::new().max_rect(header_rect), |ui| {
-            ui.add_space(5.0);
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new(header_title)
-                        .strong()
-                        .color(palette.text_muted),
-                );
-            });
-        });
-
-        let scroll_outer =
-            Rect::from_min_max(Pos2::new(rect.left(), header_rect.bottom()), rect.max);
-        let scroll_id = match side {
-            PortSide::Source => "sources_scroll_area",
-            PortSide::Dest => "dests_scroll_area",
-        };
-
-        let pointer_pos = col_ui.ctx().pointer_interact_pos();
-
-        let mut scroll_ui = col_ui.new_child(
-            UiBuilder::new()
-                .max_rect(scroll_outer)
-                .layout(Layout::top_down(Align::Min)),
-        );
-
-        let scroll_out = ScrollArea::vertical()
-            .id_salt(scroll_id)
-            .auto_shrink([false, false])
-            .show(&mut scroll_ui, |ui| {
-                ui.add_space(8.0);
-                if groups.is_empty() {
-                    ui.add_space(18.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new("No matching MIDI ports").color(palette.text_dimmed),
-                        );
-                    });
-                }
-
-                for group in groups {
-                    let client = group.client;
-                    let card_margin = Margin::symmetric(8, 6);
-                    Frame::new()
-                        .fill(palette.card_bg)
-                        .stroke(Stroke::new(1.0, palette.card_border))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(card_margin)
-                        .outer_margin(Margin::symmetric(8, 3))
-                        .show(ui, |ui| {
-                            ui.set_width((scroll_outer.width() - 34.0).max(120.0));
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(&client.name)
-                                        .strong()
-                                        .color(palette.text_primary),
-                                );
-                                Frame::new()
-                                    .fill(palette.badge_bg)
-                                    .corner_radius(CornerRadius::same(4))
-                                    .inner_margin(Margin::symmetric(5, 1))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(client.id.to_string())
-                                                .small()
-                                                .color(palette.badge_text),
-                                        );
-                                    });
-                                if client.is_midi_through {
-                                    ui.label(
-                                        RichText::new("Virtual").small().color(palette.text_dimmed),
-                                    );
-                                } else if client.is_system {
-                                    ui.label(
-                                        RichText::new("System").small().color(palette.text_dimmed),
-                                    );
-                                }
-                            });
-
-                            ui.add_space(4.0);
-
-                            for filtered_port in &group.ports {
-                                let port = filtered_port.port;
-                                let row_width = ui.available_width();
-                                let (row_rect, row_resp) = ui.allocate_exact_size(
-                                    Vec2::new(row_width, ROW_HEIGHT),
-                                    Sense::click_and_drag(),
-                                );
-
-                                let is_connected = connected_ports.contains(&port.addr);
-                                let is_selected = selected_port == Some((side, port.addr));
-                                let is_counterpart_hl =
-                                    highlighted_counterparts.contains(&port.addr);
-                                let is_valid_drop_side =
-                                    drag_origin_side.is_some_and(|orig| orig != side);
-                                let is_pointer_inside = pointer_pos.is_some_and(|p| {
-                                    row_rect.contains(p) && scroll_outer.contains(p)
-                                });
-                                let is_hovered = row_resp.hovered() || is_pointer_inside;
-
-                                if is_hovered && scroll_outer.contains(row_rect.center()) {
-                                    out.hovered_port = Some((side, port.addr));
-                                }
-                                if is_valid_drop_side && is_pointer_inside {
-                                    out.drag_target_hit = Some((side, port.addr));
-                                }
-
-                                let row_bg = if is_selected {
-                                    palette.row_selected
-                                } else if is_valid_drop_side && is_pointer_inside {
-                                    palette.drop_target_bg
-                                } else if is_counterpart_hl {
-                                    palette.row_counterpart_hl
-                                } else if is_hovered {
-                                    palette.row_hover
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-
-                                if row_bg != Color32::TRANSPARENT {
-                                    ui.painter().rect_filled(
-                                        row_rect,
-                                        CornerRadius::same(5),
-                                        row_bg,
-                                    );
-                                }
-                                if is_selected {
-                                    ui.painter().rect_stroke(
-                                        row_rect,
-                                        CornerRadius::same(5),
-                                        Stroke::new(1.2, palette.accent),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-
-                                let socket_x = match side {
-                                    PortSide::Source => row_rect.right() - 12.0,
-                                    PortSide::Dest => row_rect.left() + 12.0,
-                                };
-                                let socket_center = Pos2::new(socket_x, row_rect.center().y);
-                                let socket_radius =
-                                    if is_hovered || is_selected { 5.5 } else { 4.8 };
-
-                                let socket_color = if is_connected {
-                                    match side {
-                                        PortSide::Source => {
-                                            wire_color_for_client(palette, &client.name, client.id)
-                                        }
-                                        PortSide::Dest => palette.socket_connected_fill,
-                                    }
-                                } else {
-                                    palette.socket_fill
-                                };
-
-                                let socket_stroke_color =
-                                    if is_selected || (is_valid_drop_side && is_pointer_inside) {
-                                        palette.accent
-                                    } else if is_connected {
-                                        socket_color
-                                    } else {
-                                        palette.socket_stroke
-                                    };
-
-                                ui.painter().circle(
-                                    socket_center,
-                                    socket_radius,
-                                    socket_color,
-                                    Stroke::new(1.6, socket_stroke_color),
-                                );
-
-                                let text_color = match filtered_port.match_kind {
-                                    FilterMatch::Direct => palette.text_primary,
-                                    FilterMatch::Counterpart => palette.text_dimmed,
-                                };
-                                let idx_color = palette.text_muted;
-
-                                let text_rect = match side {
-                                    PortSide::Source => Rect::from_min_max(
-                                        Pos2::new(row_rect.left() + 8.0, row_rect.top()),
-                                        Pos2::new(socket_center.x - 10.0, row_rect.bottom()),
-                                    ),
-                                    PortSide::Dest => Rect::from_min_max(
-                                        Pos2::new(socket_center.x + 10.0, row_rect.top()),
-                                        Pos2::new(row_rect.right() - 8.0, row_rect.bottom()),
-                                    ),
-                                };
-
-                                ui.scope_builder(UiBuilder::new().max_rect(text_rect), |ui| {
-                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(format!(":{}", port.addr.port))
-                                                .small()
-                                                .monospace()
-                                                .color(idx_color),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&port.name).color(text_color),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
-                                });
-
-                                let clip = if socket_center.y < scroll_outer.top() {
-                                    ClipState::Above
-                                } else if socket_center.y > scroll_outer.bottom() {
-                                    ClipState::Below
-                                } else {
-                                    ClipState::Visible
-                                };
-                                let edge_x = match side {
-                                    PortSide::Source => rect.right(),
-                                    PortSide::Dest => rect.left(),
-                                };
-                                out.anchors.insert(
-                                    port.addr,
-                                    SocketAnchor {
-                                        addr: port.addr,
-                                        pos: Pos2::new(edge_x, socket_center.y),
-                                        clip,
-                                    },
-                                );
-
-                                if row_resp.drag_started() && drag_origin_side.is_none() {
-                                    let p_pos =
-                                        row_resp.interact_pointer_pos().unwrap_or(socket_center);
-                                    out.started_drag = Some(DragState {
-                                        origin_side: side,
-                                        origin_addr: port.addr,
-                                        origin_pos: Pos2::new(edge_x, socket_center.y),
-                                        pointer_pos: p_pos,
-                                    });
-                                }
-
-                                if row_resp.clicked() {
-                                    out.clicked_port = Some(port.addr);
-                                }
-
-                                row_resp.context_menu(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}:{} ({})",
-                                            client.name, port.name, port.addr
-                                        ))
-                                        .small()
-                                        .color(palette.text_muted),
-                                    );
-                                    ui.separator();
-                                    let conn_count = match side {
-                                        PortSide::Source => {
-                                            snapshot.connections_for_source(port.addr).len()
-                                        }
-                                        PortSide::Dest => {
-                                            snapshot.connections_for_dest(port.addr).len()
-                                        }
-                                    };
-                                    if conn_count > 0
-                                        && ui
-                                            .button(format!("Disconnect all ({conn_count})"))
-                                            .clicked()
-                                    {
-                                        out.disconnect_all_for = Some(port.addr);
-                                        ui.close();
-                                    }
-                                    if ui.button("Copy port address").clicked() {
-                                        out.copy_addr_for = Some(port.addr);
-                                        ui.close();
-                                    }
-                                });
-                            }
-                        });
-                }
-                ui.add_space(8.0);
-            });
-
-        out.band = Rangef::new(scroll_out.inner_rect.top(), scroll_out.inner_rect.bottom());
-        out.clicked_empty = col_ui.ctx().input(|i| i.pointer.primary_clicked())
-            && out.clicked_port.is_none()
-            && pointer_pos.is_some_and(|p| scroll_outer.contains(p))
-            && drag_origin_side.is_none()
-            && out.started_drag.is_none();
-
-        out
-    }
-
     fn handle_port_click(&mut self, side: PortSide, addr: PortAddr) {
         match self.selected_port {
             Some((sel_side, sel_addr)) if sel_side == side && sel_addr == addr => {
@@ -1146,8 +742,8 @@ impl PatchbayApp {
     fn render_patchbay(&mut self, ui: &mut Ui, palette: &ThemePalette) {
         let drag_origin_side = self.drag_state.as_ref().map(|d| d.origin_side);
         let selected_port = self.selected_port;
-        let hovered_port = self.hovered_port;
-        let hovered_wire = self.hovered_wire;
+        let prev_hovered_port = self.hovered_port;
+        let prev_hovered_wire = self.hovered_wire;
 
         let full_rect = ui.available_rect_before_wrap();
         let gutter_width = (full_rect.width() * 0.23).clamp(110.0, 230.0);
@@ -1172,7 +768,7 @@ impl PatchbayApp {
             full_rect.max,
         );
 
-        let (src_out, dst_out, gutter_out, snapped_target) = {
+        let (src_out, dst_out, gutter_out, snapped_target, live_drag_origin) = {
             let filtered = filter_topology(&self.snapshot, self.show_system, &self.filter_text);
 
             let connected_sources: BTreeSet<PortAddr> =
@@ -1183,7 +779,7 @@ impl PatchbayApp {
             // Determine counterpart ports to highlight when hovering a port or a wire.
             let mut hl_sources = BTreeSet::new();
             let mut hl_dests = BTreeSet::new();
-            let focused_port = hovered_port.or(selected_port);
+            let focused_port = prev_hovered_port.or(selected_port);
             if let Some((side, addr)) = focused_port {
                 for conn in &filtered.connections {
                     match side {
@@ -1196,40 +792,52 @@ impl PatchbayApp {
                         _ => {}
                     }
                 }
-            } else if let Some(wire) = hovered_wire {
+            } else if let Some(wire) = prev_hovered_wire {
                 hl_sources.insert(wire.source);
                 hl_dests.insert(wire.dest);
             }
 
-            let src_out = Self::render_port_column(
-                &self.snapshot,
-                selected_port,
-                drag_origin_side,
+            let src_out = render_port_column(
                 ui,
-                left_rect,
-                PortSide::Source,
-                &filtered.sources,
-                &connected_sources,
-                &hl_sources,
-                palette,
+                &ColumnInput {
+                    snapshot: &self.snapshot,
+                    show_system: self.show_system,
+                    selected_port,
+                    drag_origin_side,
+                    rect: left_rect,
+                    side: PortSide::Source,
+                    groups: &filtered.sources,
+                    connected_ports: &connected_sources,
+                    highlighted_counterparts: &hl_sources,
+                    palette,
+                },
             );
-            let dst_out = Self::render_port_column(
-                &self.snapshot,
-                selected_port,
-                drag_origin_side,
+            let dst_out = render_port_column(
                 ui,
-                right_rect,
-                PortSide::Dest,
-                &filtered.destinations,
-                &connected_dests,
-                &hl_dests,
-                palette,
+                &ColumnInput {
+                    snapshot: &self.snapshot,
+                    show_system: self.show_system,
+                    selected_port,
+                    drag_origin_side,
+                    rect: right_rect,
+                    side: PortSide::Dest,
+                    groups: &filtered.destinations,
+                    connected_ports: &connected_dests,
+                    highlighted_counterparts: &hl_dests,
+                    palette,
+                },
             );
 
             let vertical_band = Rangef::new(
                 src_out.band.min.max(dst_out.band.min),
                 src_out.band.max.min(dst_out.band.max),
             );
+
+            // Use same-frame hovered port for zero-latency wire highlighting in the gutter.
+            let live_focused_port = src_out
+                .hovered_port
+                .or(dst_out.hovered_port)
+                .or(selected_port);
 
             let gutter_out = render_gutter(
                 ui,
@@ -1240,8 +848,8 @@ impl PatchbayApp {
                     source_anchors: &src_out.anchors,
                     dest_anchors: &dst_out.anchors,
                     vertical_band,
-                    focused_port,
-                    prev_hovered_wire: hovered_wire,
+                    focused_port: live_focused_port,
+                    prev_hovered_wire,
                     palette,
                 },
             );
@@ -1258,13 +866,36 @@ impl PatchbayApp {
                 anchor_map.get(&hit_addr).map(|a| (hit_addr, a.pos))
             });
 
-            (src_out, dst_out, gutter_out, snapped_target)
+            let live_drag_origin = self.drag_state.as_ref().and_then(|drag| {
+                let anchor_map = match drag.origin_side {
+                    PortSide::Source => &src_out.anchors,
+                    PortSide::Dest => &dst_out.anchors,
+                };
+                anchor_map.get(&drag.origin_addr).map(|anchor| {
+                    let (clamped_y, _) = clamp_anchor_y(anchor, vertical_band);
+                    Pos2::new(anchor.pos.x, clamped_y)
+                })
+            });
+
+            (
+                src_out,
+                dst_out,
+                gutter_out,
+                snapped_target,
+                live_drag_origin,
+            )
         };
 
-        self.hovered_port = src_out.hovered_port.or(dst_out.hovered_port);
-        self.hovered_wire = gutter_out.hovered_wire;
+        let new_hovered_port = src_out.hovered_port.or(dst_out.hovered_port);
+        let new_hovered_wire = gutter_out.hovered_wire;
+        if new_hovered_port != prev_hovered_port || new_hovered_wire != prev_hovered_wire {
+            ui.ctx().request_repaint();
+        }
+        self.hovered_port = new_hovered_port;
+        self.hovered_wire = new_hovered_wire;
 
         if let Some(drag) = src_out.started_drag.or(dst_out.started_drag) {
+            self.selected_port = None;
             self.drag_state = Some(drag);
         }
 
@@ -1300,13 +931,14 @@ impl PatchbayApp {
             if let Some(p) = ui.ctx().pointer_interact_pos() {
                 drag.pointer_pos = p;
             }
+            let origin_pos = live_drag_origin.unwrap_or(drag.origin_pos);
 
             if ui.ctx().input(|i| i.pointer.primary_down()) {
                 let target_pos = snapped_target.map_or(drag.pointer_pos, |(_, pos)| pos);
                 draw_drag_preview(
                     ui.ctx(),
                     drag.origin_side,
-                    drag.origin_pos,
+                    origin_pos,
                     target_pos,
                     snapped_target.is_some(),
                     palette,
