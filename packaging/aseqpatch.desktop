@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=aseqpatch
+GenericName=ALSA MIDI Patchbay
+Comment=Minimal ALSA MIDI sequencer connection manager
+Exec=aseqpatch
+Icon=audio-card
+Terminal=false
+Categories=AudioVideo;Audio;Midi;
+Keywords=ALSA;MIDI;Sequencer;Patchbay;aconnect;
+StartupNotify=true
+StartupWMClass=aseqpatch
