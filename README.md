@@ -21,7 +21,17 @@ Focused strictly on MIDI sequencer routing (`READ | SUBS_READ` sources to `WRITE
 - **Demo mode (`--demo`):** In-memory simulated hardware/software MIDI rig for testing without physical devices.
 - **Adwaita Light & Dark themes:** Follows your desktop theme preference by default with a manual toolbar toggle.
 
-## Ubuntu Build Prerequisites
+## Installation
+
+### Ubuntu / Debian (`.deb` release)
+
+Download the `.deb` package from the GitHub Releases page and install it with `apt`:
+
+```bash
+sudo apt install ./aseqpatch_*_amd64.deb
+```
+
+### Build from Source
 
 Install the ALSA development headers and `pkg-config` along with a Rust toolchain (`rustup`):
 
@@ -47,6 +57,10 @@ cargo run -- --demo
 
 # Build release binary
 cargo build --release
+
+# Build a .deb package locally (outputs to target/debian/)
+cargo build --release --locked
+./packaging/build-deb.sh
 ```
 
 CLI options:

@@ -49,6 +49,11 @@ jobs:
       - run: cargo build --release
       - run: ./target/release/aseqpatch --help
       - run: ./target/release/aseqpatch --version
+      - name: Build and verify .deb package
+        run: |
+          DEB_PATH="$(./packaging/build-deb.sh)"
+          dpkg-deb --info "${DEB_PATH}"
+          dpkg-deb --contents "${DEB_PATH}"
 
   coverage:
     name: Coverage
