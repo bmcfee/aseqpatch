@@ -10,6 +10,7 @@ use crate::ui::gutter::{ClipState, PortSide, SocketAnchor};
 use crate::ui::theme::{ThemePalette, wire_color_for_client};
 
 const ROW_HEIGHT: f32 = 30.0;
+const CLIENT_HEADER_HEIGHT: f32 = 22.0;
 
 #[derive(Debug, Clone)]
 pub struct DragState {
@@ -86,17 +87,19 @@ pub fn render_port_column(ui: &mut Ui, input: &ColumnInput<'_>) -> ColumnOutput 
         [header_rect.left_bottom(), header_rect.right_bottom()],
         Stroke::new(1.0, palette.border_subtle),
     );
-    col_ui.scope_builder(UiBuilder::new().max_rect(header_rect), |ui| {
-        ui.add_space(5.0);
-        ui.horizontal(|ui| {
+    col_ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(header_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
             ui.add_space(10.0);
             ui.label(
                 RichText::new(header_title)
                     .strong()
                     .color(palette.text_muted),
             );
-        });
-    });
+        },
+    );
 
     let scroll_outer = Rect::from_min_max(Pos2::new(rect.left(), header_rect.bottom()), rect.max);
     let scroll_id = match side {
@@ -114,6 +117,8 @@ pub fn render_port_column(ui: &mut Ui, input: &ColumnInput<'_>) -> ColumnOutput 
 
     let scroll_out = ScrollArea::vertical()
         .id_salt(scroll_id)
+        .max_width(scroll_outer.width())
+        .max_height(scroll_outer.height())
         .auto_shrink([false, false])
         .show(&mut scroll_ui, |ui| {
             ui.add_space(8.0);
@@ -134,48 +139,52 @@ pub fn render_port_column(ui: &mut Ui, input: &ColumnInput<'_>) -> ColumnOutput 
                     .inner_margin(Margin::symmetric(8, 6))
                     .outer_margin(Margin::symmetric(8, 3))
                     .show(ui, |ui| {
-                        ui.set_width((ui.available_width() - 16.0).max(120.0));
+                        let card_inner_width = ui.available_width().max(120.0);
+                        ui.set_width(card_inner_width);
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if client.is_midi_through {
-                                ui.label(
-                                    RichText::new("Virtual").small().color(palette.text_dimmed),
-                                );
-                            } else if client.is_system {
-                                ui.label(
-                                    RichText::new("System").small().color(palette.text_dimmed),
-                                );
-                            }
-                            Frame::new()
-                                .fill(palette.badge_bg)
-                                .corner_radius(CornerRadius::same(4))
-                                .inner_margin(Margin::symmetric(5, 1))
-                                .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(card_inner_width, CLIENT_HEADER_HEIGHT),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                if client.is_midi_through {
                                     ui.label(
-                                        RichText::new(client.id.to_string())
-                                            .small()
-                                            .color(palette.badge_text),
+                                        RichText::new("Virtual").small().color(palette.text_dimmed),
+                                    );
+                                } else if client.is_system {
+                                    ui.label(
+                                        RichText::new("System").small().color(palette.text_dimmed),
+                                    );
+                                }
+                                Frame::new()
+                                    .fill(palette.badge_bg)
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(5, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(client.id.to_string())
+                                                .small()
+                                                .color(palette.badge_text),
+                                        );
+                                    });
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&client.name)
+                                                .strong()
+                                                .color(palette.text_primary),
+                                        )
+                                        .truncate(),
                                     );
                                 });
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&client.name)
-                                            .strong()
-                                            .color(palette.text_primary),
-                                    )
-                                    .truncate(),
-                                );
-                            });
-                        });
+                            },
+                        );
 
                         ui.add_space(4.0);
 
                         for filtered_port in &group.ports {
                             let port = filtered_port.port;
-                            let row_width = ui.available_width();
                             let (row_rect, row_resp) = ui.allocate_exact_size(
-                                Vec2::new(row_width, ROW_HEIGHT),
+                                Vec2::new(card_inner_width, ROW_HEIGHT),
                                 Sense::click_and_drag(),
                             );
 
@@ -380,4 +389,96 @@ pub fn render_port_column(ui: &mut Ui, input: &ColumnInput<'_>) -> ColumnOutput 
         && out.started_drag.is_none();
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{MidiBackend, MockBackend};
+    use crate::model::filter_topology;
+
+    #[test]
+    fn columns_have_consistent_compact_card_heights() {
+        let backend = MockBackend::new();
+        let snapshot = backend.snapshot().expect("mock snapshot");
+        let filtered = filter_topology(&snapshot, false, "");
+        let palette = ThemePalette::dark();
+        let empty = BTreeSet::new();
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(820.0, 540.0))),
+            ..Default::default()
+        };
+
+        let mut src_out = ColumnOutput::default();
+        let mut dst_out = ColumnOutput::default();
+
+        let mut full_output = ctx.run_ui(raw_input, |ui| {
+            let left_rect = Rect::from_min_size(Pos2::new(0.0, 40.0), Vec2::new(310.0, 460.0));
+            let right_rect = Rect::from_min_size(Pos2::new(510.0, 40.0), Vec2::new(310.0, 460.0));
+
+            src_out = render_port_column(
+                ui,
+                &ColumnInput {
+                    snapshot: &snapshot,
+                    show_system: false,
+                    selected_port: None,
+                    drag_origin_side: None,
+                    rect: left_rect,
+                    side: PortSide::Source,
+                    groups: &filtered.sources,
+                    connected_ports: &empty,
+                    highlighted_counterparts: &empty,
+                    palette: &palette,
+                },
+            );
+            dst_out = render_port_column(
+                ui,
+                &ColumnInput {
+                    snapshot: &snapshot,
+                    show_system: false,
+                    selected_port: None,
+                    drag_origin_side: None,
+                    rect: right_rect,
+                    side: PortSide::Dest,
+                    groups: &filtered.destinations,
+                    connected_ports: &empty,
+                    highlighted_counterparts: &empty,
+                    palette: &palette,
+                },
+            );
+        });
+        full_output.textures_delta.clear();
+
+        let src_14 = src_out.anchors[&PortAddr::new(14, 0)].pos.y;
+        let src_20 = src_out.anchors[&PortAddr::new(20, 0)].pos.y;
+        let src_24 = src_out.anchors[&PortAddr::new(24, 0)].pos.y;
+
+        let dst_14 = dst_out.anchors[&PortAddr::new(14, 0)].pos.y;
+        let dst_20 = dst_out.anchors[&PortAddr::new(20, 0)].pos.y;
+        let dst_24 = dst_out.anchors[&PortAddr::new(24, 0)].pos.y;
+
+        // First client card must stay compact at the top, never expanding to fill the window.
+        assert!(src_14 < 140.0, "first source card stretched: y={src_14}");
+        assert!(dst_14 < 140.0, "first dest card stretched: y={dst_14}");
+
+        let src_step1 = src_20 - src_14;
+        let dst_step1 = dst_20 - dst_14;
+        let src_step2 = src_24 - src_20;
+        let dst_step2 = dst_24 - dst_20;
+
+        assert!(
+            (50.0..=110.0).contains(&src_step1),
+            "unexpected source card step: {src_step1}"
+        );
+        assert!(
+            (src_step1 - dst_step1).abs() < 1.0,
+            "source/dest vertical mismatch: {src_step1} vs {dst_step1}"
+        );
+        assert!(
+            (src_step2 - dst_step2).abs() < 1.0,
+            "source/dest vertical mismatch: {src_step2} vs {dst_step2}"
+        );
+    }
 }

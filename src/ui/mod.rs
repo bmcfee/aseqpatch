@@ -484,14 +484,14 @@ impl PatchbayApp {
     fn render_toolbar(&mut self, ui: &mut Ui, palette: &ThemePalette) {
         let filter_id = Id::unique(FILTER_INPUT_ID);
 
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
 
             // Live search filter
             let filter_edit = TextEdit::singleline(&mut self.filter_text)
                 .id(filter_id)
                 .hint_text("Filter ports... (Ctrl+F)")
-                .desired_width(155.0);
+                .desired_width(135.0);
             let filter_resp = ui.add(filter_edit);
             if self.focus_filter_requested {
                 filter_resp.request_focus();
@@ -512,7 +512,7 @@ impl PatchbayApp {
             let selected_label = self.selected_preset.as_deref().unwrap_or("Presets...");
             ComboBox::from_id_salt("preset_combo")
                 .selected_text(selected_label)
-                .width(120.0)
+                .width(110.0)
                 .show_ui(ui, |ui| {
                     if self.preset_store.presets.is_empty() {
                         ui.label(
@@ -746,22 +746,17 @@ impl PatchbayApp {
         let prev_hovered_wire = self.hovered_wire;
 
         let full_rect = ui.available_rect_before_wrap();
-        let gutter_width = (full_rect.width() * 0.23).clamp(110.0, 230.0);
-        let col_width = ((full_rect.width() - gutter_width) * 0.5).max(160.0);
+        let total_w = full_rect.width().max(1.0);
+        let gutter_width = (total_w * 0.24).clamp(100.0, 220.0).min(total_w * 0.35);
+        let col_width = (total_w - gutter_width) * 0.5;
 
         let left_rect = Rect::from_min_max(
             full_rect.min,
-            Pos2::new(
-                (full_rect.left() + col_width).min(full_rect.right()),
-                full_rect.bottom(),
-            ),
+            Pos2::new(full_rect.left() + col_width, full_rect.bottom()),
         );
         let gutter_rect = Rect::from_min_max(
             Pos2::new(left_rect.right(), full_rect.top()),
-            Pos2::new(
-                (left_rect.right() + gutter_width).min(full_rect.right()),
-                full_rect.bottom(),
-            ),
+            Pos2::new(left_rect.right() + gutter_width, full_rect.bottom()),
         );
         let right_rect = Rect::from_min_max(
             Pos2::new(gutter_rect.right(), full_rect.top()),
