@@ -485,13 +485,13 @@ impl PatchbayApp {
         let filter_id = Id::unique(FILTER_INPUT_ID);
 
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
 
             // Live search filter
             let filter_edit = TextEdit::singleline(&mut self.filter_text)
                 .id(filter_id)
-                .hint_text("Filter ports... (Ctrl+F)")
-                .desired_width(135.0);
+                .hint_text("Filter… (Ctrl+F)")
+                .desired_width(118.0);
             let filter_resp = ui.add(filter_edit);
             if self.focus_filter_requested {
                 filter_resp.request_focus();
@@ -512,7 +512,7 @@ impl PatchbayApp {
             let selected_label = self.selected_preset.as_deref().unwrap_or("Presets...");
             ComboBox::from_id_salt("preset_combo")
                 .selected_text(selected_label)
-                .width(110.0)
+                .width(92.0)
                 .show_ui(ui, |ui| {
                     if self.preset_store.presets.is_empty() {
                         ui.label(
@@ -613,8 +613,8 @@ impl PatchbayApp {
                 }
 
                 if ui
-                    .toggle_value(&mut self.show_system, "System ports")
-                    .on_hover_text("Show or hide ALSA System client (Timer, Announce)")
+                    .toggle_value(&mut self.show_system, "System")
+                    .on_hover_text("Show or hide ALSA System ports (Timer, Announce)")
                     .changed()
                 {
                     self.prune_stale_selection();

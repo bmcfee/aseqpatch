@@ -4,6 +4,8 @@ A minimal, standalone Rust desktop ALSA MIDI patchbay replacing `aconnectgui` on
 
 Focused strictly on MIDI sequencer routing (`READ | SUBS_READ` sources to `WRITE | SUBS_WRITE` destinations) with an Adwaita-inspired two-column bipartite UI, anti-aliased Bezier patch cables, event-driven ALSA topology updates, undo/redo, and name-based presets.
 
+![aseqpatch MIDI patchbay screenshot](docs/screenshot.png)
+
 ## Features
 
 - **Native ALSA Sequencer backend (`/dev/snd/seq`):** Event-driven background thread subscribed to `System:Announce` (`0:1`) using `poll`—zero busy polling, and your `aconnect -l` port list stays clean (no user MIDI port pollution).

@@ -81,7 +81,7 @@ fn main() -> ExitCode {
             .with_title(title)
             .with_app_id(APP_ID)
             .with_inner_size([820.0, 540.0])
-            .with_min_inner_size([680.0, 400.0])
+            .with_min_inner_size([780.0, 400.0])
             .with_resizable(true),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
